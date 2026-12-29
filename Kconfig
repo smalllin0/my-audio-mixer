@@ -1,0 +1,90 @@
+menu "MyAudioMixer 组件配置"
+
+    choice MY_AUDIO_MIXER_DRIVER
+        prompt "混音驱动方式（编译期二选一）"
+        default MY_AUDIO_MIXER_DRIVER_TASK
+        help
+            编译期只编入选中的那一种驱动，另一种驱动的实现、实例成员与依赖都不参与
+            编译，以减小固件体积与每个实例的内存。若 Init() 传入的 Config::driver
+            与此处选择不一致，会返回 ESP_ERR_NOT_SUPPORTED。
+
+        config MY_AUDIO_MIXER_DRIVER_TASK
+            bool "独立混音任务（Driver::kTask）"
+            help
+                组件 Start 时创建独立 FreeRTOS 混音任务，按帧时钟调用 Step()；
+                节拍稳定，写输出 sink 阻塞等 DMA 时不与其它后台任务争用线程。
+
+        config MY_AUDIO_MIXER_DRIVER_BG
+            bool "共享后台线程（Driver::kBackground）"
+            help
+                不建任务，由 esp_timer 周期节拍把「推进一拍 Step()」调度到
+                my-background 的共享后台线程。省下一份任务栈，但 Step() 写输出
+                sink 会阻塞等 DMA（每拍约 5 ms），属重载，会占住共享后台线程、
+                饿死排在后面的其它后台任务；仅在确认后台无实时敏感任务时选用。
+    endchoice
+
+    config MY_AUDIO_MIXER_MAX_INPUTS
+        int "最大输入轨数（N）"
+        default 4
+        range 1 128
+        help
+            MIMO 增益矩阵的输入路数上限，决定 gain_[N][M] 与输入轨对象数组的大小。
+            每路输入各自持有一份环形缓冲。
+
+    config MY_AUDIO_MIXER_MAX_OUTPUTS
+        int "最大输出轨数（M）"
+        default 2
+        range 1 128
+        help
+            MIMO 增益矩阵的输出路数上限（每路对应一个 AudioSink*）。
+            M=1 即传统 N×1 混音器。
+
+    config MY_AUDIO_MIXER_INPUT_RING_FRAMES
+        int "每输入轨环形缓冲帧数"
+        default 512
+        range 64 8192
+        help
+            每路输入的缓冲容量 = 该值 × 帧字节数。写满时 InputSink::Write()
+            按实际剩余空间部分写入，向上游传递背压；太小易欠载，太大占堆。
+
+    config MY_AUDIO_MIXER_PUMP_FRAMES
+        int "每拍混音帧数"
+        default 240
+        range 16 2048
+        help
+            每次 Step() 从各输入取这么多帧做矩阵求和并写出。
+            44.1kHz 下 240 帧约 5.4 ms；应结合输出 sink 的 DMA 缓冲时长选取，
+            避免输出断续。帧时钟颗粒度由它与采样率共同决定。
+
+    config MY_AUDIO_MIXER_BG_TICK_MS
+        int "后台驱动（my-background）的周期节拍（毫秒）"
+        default 5
+        range 1 50
+        help
+            仅在 Driver::kBackground 下生效：每隔这么久向 my-background 投递一次
+            「推进一拍 Step()」。只在 Start 后启动、Stop 时停止；调大省 CPU 但
+            DMA 回填不及时可能断续，必须明显小于输出 DMA 缓冲时长。
+
+    config MY_AUDIO_MIXER_TASK_STACK
+        int "混音任务栈大小（字节）"
+        default 4096
+        range 2048 32768
+        help
+            仅在 Driver::kTask 下生效。
+
+    config MY_AUDIO_MIXER_TASK_PRIORITY
+        int "混音任务优先级"
+        default 4
+        range 0 24
+        help
+            仅在 Driver::kTask 下生效；写输出 sink 会阻塞等 DMA，
+            不宜高于录音/语音识别等实时任务。
+
+    config MY_AUDIO_MIXER_TASK_CORE
+        int "混音任务绑定的 CPU 核（-1 = 不绑核）"
+        default -1
+        range -1 1
+        help
+            仅在 Driver::kTask 下生效；双核芯片有意义，单核保持 -1 或 0。
+
+endmenu
