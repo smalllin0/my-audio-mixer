@@ -16,21 +16,10 @@
 #include <utility>
 #include <vector>
 
-#include "esp_idf_version.h"
 #include "esp_log.h"
 #include "freertos/task.h"
-#if CONFIG_MY_AUDIO_MIXER_DRIVER_BG
-#include "my_background.h"
-#include "my_task.h"
-#endif
 
 static const char* TAG = "MyAudioMixer";
-
-#if CONFIG_MY_AUDIO_MIXER_DRIVER_BG
-// my-background 头只声明未定义 BgLock::mux；若宿主工程未定义，这里提供 weak 默认。
-__attribute__((weak)) portMUX_TYPE BgLock::mux = portMUX_INITIALIZER_UNLOCKED;
-constexpr const char* kBgTaskName = "MyAudioMixer";
-#endif
 
 namespace {
     inline uint32_t MsToFrames(uint32_t ms, uint32_t sample_rate)
@@ -189,11 +178,6 @@ struct MyAudioMixer::OutputTrack {
     bool       mute = false;     // 静音标志
 };
 
-// ---- GainCell：按帧线性淡变 ----
-//       给定起点 from、终点 to、总帧数 fade_len，第 k 帧取
-//       current = from + (to - from) × (k / fade_len)
-// 每调一次 Tick() 前进一帧并返回本帧增益；fade_len == 0 表示无淡变、恒定 current。
-
 /// @brief 立即设置增益值
 /// @note 无渐变等特效，直接生效
 void MyAudioMixer::GainCell::Set(float g)
@@ -251,7 +235,6 @@ size_t MyAudioMixer::InputTrack::Sink::Write(const void* data, size_t len)
     return owner->WriteInput(id, data, len);   // 转给混音器的写入逻辑
 }
 
-// ----------音轨缓冲读取、消费-----------
 
 /// @brief 只读方式读取指定字节数
 /// @note 不消费缓冲字节数
@@ -284,72 +267,12 @@ void MyAudioMixer::InputTrack::Consume(size_t need)
     }
 }
 
-// ============================================================
-// 后台驱动任务节点（仅 Driver::kBackground）
-// ============================================================
-#if CONFIG_MY_AUDIO_MIXER_DRIVER_BG
-struct MyAudioMixer::BgStepTask : BgTask {
-    struct Data {
-        MyAudioMixer* mixer;
-        uint32_t      gen;
-    };
 
-    BgStepTask(MyAudioMixer* mixer, uint32_t gen)
-    {
-        emplace<Data>(mixer, gen);
-    }
-
-    ~BgStepTask() override
-    {
-        auto* d = get<Data>();
-        if (d != nullptr && d->mixer != nullptr) {
-            d->mixer->OnBgStepGone(d->gen);
-        }
-    }
-
-protected:
-    bool Run() override
-    {
-        auto* d = get<Data>();
-        if (d != nullptr && d->mixer != nullptr) {
-            d->mixer->OnBgStepRun(d->gen);
-        }
-        return false;   // 跑完即析构，由 esp_timer 周期节拍投递下一拍，不重排（避免忙轮询）
-    }
-};
-#endif  // CONFIG_MY_AUDIO_MIXER_DRIVER_BG
-
-// ============================================================
-// MyAudioMixer
-// ============================================================
-
-MyAudioMixer::MyAudioMixer() = default;
 
 MyAudioMixer::~MyAudioMixer()
 {
-#if CONFIG_MY_AUDIO_MIXER_DRIVER_BG
-    // 1) 禁止再投递新 step；已在路上的定时器回调看到 bg_stopping_ 后直接返回
-    {
-        std::lock_guard<std::mutex> bg_lock(bg_mutex_);
-        bg_stopping_.store(true);
-    }
-#endif
     Stop();
     Deinit();
-#if CONFIG_MY_AUDIO_MIXER_DRIVER_BG
-    // 2) 等已入队/正在执行的 step 全部走完，再停删定时器（保证回调不再碰 this）
-    while (bg_inflight_.load() > 0) vTaskDelay(1);
-    if (bg_timer_ != nullptr) {
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
-        esp_timer_stop_blocking(bg_timer_, portMAX_DELAY);
-#else
-        esp_timer_stop(bg_timer_);
-        vTaskDelay(pdMS_TO_TICKS(2));
-#endif
-        esp_timer_delete(bg_timer_);
-        bg_timer_ = nullptr;
-    }
-#endif
 }
 
 /// @brief 初始化混音器
@@ -375,32 +298,6 @@ esp_err_t MyAudioMixer::Init(const Config& cfg)
         cfg.input_ring_frames == 0 || cfg.pump_frames == 0) {
         return ESP_ERR_INVALID_ARG;
     }
-#if CONFIG_MY_AUDIO_MIXER_DRIVER_TASK
-    if (cfg.driver != Driver::kTask) {
-        ESP_LOGE(TAG, "kBackground driver is not compiled in (select CONFIG_MY_AUDIO_MIXER_DRIVER_BG)");
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-#else  // CONFIG_MY_AUDIO_MIXER_DRIVER_BG
-    if (cfg.driver != Driver::kBackground) {
-        ESP_LOGE(TAG, "kTask driver is not compiled in (select CONFIG_MY_AUDIO_MIXER_DRIVER_TASK)");
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-    if (cfg.bg_tick_ms == 0) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    // bg 驱动：先建好周期节拍定时器（Start 后按需启停）
-    esp_timer_create_args_t args = {};
-    args.callback        = &MyAudioMixer::BgTimerCb;
-    args.arg             = this;
-    args.dispatch_method = ESP_TIMER_TASK;
-    args.name            = "my_mixer";
-    const esp_err_t terr = esp_timer_create(&args, &bg_timer_);
-    if (terr != ESP_OK) {
-        ESP_LOGE(TAG, "esp_timer_create failed: %s", esp_err_to_name(terr));
-        bg_timer_ = nullptr;
-        return terr;
-    }
-#endif
 
     cfg_ = cfg;
     master_gain_.store(cfg.master_gain);
@@ -608,7 +505,8 @@ MyAudioMixer::Stats MyAudioMixer::stats() const
     return stats_;
 }
 
-/// @brief 启动混音任务
+/// @brief 启动：打开各输出 sink ，按需创建内部驱动任务
+/// @note 拓扑（AddInput/AddOutput）应在 Start 前配置完成
 esp_err_t MyAudioMixer::Start()
 {
     std::lock_guard<std::mutex> lock(api_mutex_);
@@ -630,7 +528,6 @@ esp_err_t MyAudioMixer::Start()
     if (!any_output) ESP_LOGW(TAG, "未注册输出设备");
     
     running_ = true;
-#if CONFIG_MY_AUDIO_MIXER_DRIVER_TASK
     task_exit_.store(false);
     const BaseType_t core = cfg_.task_core < 0 ? static_cast<BaseType_t>(tskNO_AFFINITY)
                                                : static_cast<BaseType_t>(cfg_.task_core);
@@ -645,70 +542,31 @@ esp_err_t MyAudioMixer::Start()
         return ESP_ERR_NO_MEM;
     }
     task_.store(created);
-#else  // CONFIG_MY_AUDIO_MIXER_DRIVER_BG
-    bg_stopping_.store(false);
-    StartBgTick();      // 启动周期节拍
-    ScheduleBgStep();   // 立即推进首拍，不必等第一个 tick
-#endif
     return ESP_OK;
 }
 
 
+/// @brief 停止：停驱动任务、等其退出后再对各输出 sink 调 Close()
 esp_err_t MyAudioMixer::Stop()
 {
     std::lock_guard<std::mutex> lock(api_mutex_);
     if (!running_) return ESP_OK;
     running_ = false;
-#if CONFIG_MY_AUDIO_MIXER_DRIVER_TASK
     task_exit_.store(true);
     TaskHandle_t h = task_.load();
     if (h != nullptr) {
         xTaskNotifyGive(h);
         while (task_.load() != nullptr) vTaskDelay(1);   // 等任务退出后再关 sink
     }
-#else  // CONFIG_MY_AUDIO_MIXER_DRIVER_BG
-    // 1) 禁止再投递新 step；停周期节拍，避免定时器回调继续投递
-    {
-        std::lock_guard<std::mutex> bg_lock(bg_mutex_);
-        bg_stopping_.store(true);
-    }
-    StopBgTick();
-    // 2) 等已入队/正在执行的 step 全部走完后再关 sink（否则 Step 会写已关闭的 sink）
-    while (bg_inflight_.load() > 0) vTaskDelay(1);
-#endif
     for (uint8_t j = 0; j < cfg_.max_outputs; ++j) {
         if (outputs_[j]) outputs_[j]->sink->Close();
     }
     return ESP_OK;
 }
 
-// ============================================================
-// 核心混音步进（8 / 16 / 24 / 32 bit）
-//
-// 一拍 Step() = 4 个阶段（读取与消费分离，消除 in_buf 拷贝与堆分配）：
-//   [1] Peek：窥视每条输入轨一拍的只读视图（1~2 段，指向 ring 内部），不推进 r/fill；
-//       欠载轨 valid=false（补静音），并累计 underrun。
-//   [2] 求和：按帧推进淡变 → 对每条输出 bus，用矩阵 G[i][j] 加权求和所有输入
-//       （统一在归一化 float ∈ [-1,1] 域），乘输出增益与主增益 → 限幅 → 按 bps 存字节。
-//   [3] Consume：所有输出算完后，统一推进各轨 r/fill 消费这一拍，归还 ring 空间。
-//   [4] 写出：写各输出 sink + 更新诊断计数。
-//
-// 为什么 Peek/Consume 分离能省掉 in_buf？
-//   同一份输入样本要被 M 个输出按不同 G[i][j] 加权，但 Peek 期间 r/fill 不动，
-//   ring 的未消费区对生产者不可写，视图稳定可读；M 路输出都从同一份视图取数，
-//   最后 Consume 一次即可。零拷贝、零 per-step 输入缓冲分配。
-//
-// 为什么统一到 float 域？
-//   求和与淡变与位深无关；位深差异收敛在 LoadNormalized / StoreNormalized 两端，
-//   避免 N×M 种位深组合各写一套循环。
-//
-// 为什么按帧推进淡变而不是按样本？
-//   淡变时长以"帧"计（MsToFrames），一帧内的所有声道共享同一个增益系数，
-//   保证左右声道同步变化、不产生声道间相位差。
-// ============================================================
 
 /// @brief 混音步进
-/// @note 支持 8 / 16 / 24 / 32 bit
+/// @note 支持 8 / 16 / 24 / 32 bit；输出 sink 非阻塞，写不下时本拍不消费输入（背压）
 MyAudioMixer::StepResult MyAudioMixer::Step()
 {
     if (!running_) return StepResult::kStopped;
@@ -716,25 +574,37 @@ MyAudioMixer::StepResult MyAudioMixer::Step()
     const uint32_t frames  = cfg_.pump_frames;
     const uint32_t ch      = cfg_.format.channels;
     const uint8_t  bps     = static_cast<uint8_t>(cfg_.format.bits_per_sample / 8);  // 每样本字节数
-    const size_t   samples = static_cast<size_t>(frames) * ch;   // 一拍的样本数（帧 × 声道）
-    const size_t   need    = samples * bps;                      // 一拍的字节数
-    const size_t   out_len = samples * bps;                      // 每路输出缓冲字节数
+    const size_t   frame_bytes = static_cast<size_t>(ch) * bps;  // 一帧（含全部声道）字节数
+    const size_t   out_stride = static_cast<size_t>(frames) * frame_bytes; // out_buf_ 每路步长
     const float    master  = master_gain_.load();
     const bool     clip    = cfg_.soft_clip;
+
+    const size_t   samples = static_cast<size_t>(frames) * ch;   // 本拍样本数（帧 × 声道）
+    const size_t   need    = samples * bps;                      // 本拍字节数
 
 
     /// 1. 只读方式抓取每条音轨的数据
     InputTrack::View views[kMaxInputs];
     uint32_t underrun = 0;
     uint32_t clips = 0;
+    uint32_t consumed_frames = 0;       // 本拍实际写出、需要从输入消费的帧数
     bool out_active[kMaxOutputs] = {};
     bool any_output_data = false;
 
     // 增益矩阵与输出增益/静音由控制线程并发修改（SetGain/RampGain/…），
-    // 这里对「取视图 + 逐帧求和」整段加锁，保证一拍内看到的增益变化是原子的；
-    // 写 sink 可能阻塞等 DMA，放在锁外。
+    // 这里对「取视图 + 逐帧求和 + 写出」整段加锁，保证一拍内看到的增益变化是原子的。
+    // 输出 sink 按约定是非阻塞写（返回实际接收字节数），不会阻塞等 DMA。
     {
         std::lock_guard<std::mutex> ctrl_lock(ctrl_mutex_);
+
+        // 快照本拍开始前的增益状态：只写出一部分帧时回滚到已写出帧的位置，
+        // 使下一拍从同一输入位置重混时淡变进度连续
+        GainCell gain_saved[kMaxInputs][kMaxOutputs];
+        for (uint8_t i = 0; i < cfg_.max_inputs; ++i) {
+            for (uint8_t j = 0; j < cfg_.max_outputs; ++j) {
+                gain_saved[i][j] = gain_[i][j];
+            }
+        }
 
         for (uint8_t i = 0; i < cfg_.max_inputs; ++i) {
             auto& tr = inputs_[i];
@@ -759,7 +629,7 @@ MyAudioMixer::StepResult MyAudioMixer::Step()
                 out_active[j] = true;
 
                 const float og = outputs_[j]->gain;
-                uint8_t* dst = out_buf_.data() + static_cast<size_t>(j) * out_len;
+                uint8_t* dst = out_buf_.data() + static_cast<size_t>(j) * out_stride;
                 for (uint32_t c = 0; c < ch; ++c) {
 
                     // 样本统一下标
@@ -785,18 +655,46 @@ MyAudioMixer::StepResult MyAudioMixer::Step()
                 }
             }
         }
+
+        // 3. 写出：AudioSink::Write 按约定返回实际接收字节数，可能整拍写不下（0）或
+        //    只写下一部分；多路输出可写空间不同时取最小写出帧数作为本拍进度
+        //    （常规拓扑只有 1 路输出）。写多少帧就消费多少帧，形成背压。
+        if (any_output_data) {
+            const size_t mix_len = static_cast<size_t>(frames) * frame_bytes;
+            uint32_t written_frames = frames;
+            for (uint8_t j = 0; j < cfg_.max_outputs; ++j) {
+                if (!out_active[j]) continue;
+                uint8_t* src = out_buf_.data() + static_cast<size_t>(j) * out_stride;
+                const size_t written = outputs_[j]->sink->Write(src, mix_len);
+                const uint32_t wf = static_cast<uint32_t>(
+                    std::min(written, mix_len) / frame_bytes);
+                if (wf < written_frames) written_frames = wf;
+            }
+            consumed_frames = written_frames;
+
+            // 未写出的帧会在下一拍从同一输入位置重新混音，淡变状态需回到 consumed_frames 处
+            if (consumed_frames < frames) {
+                for (uint8_t i = 0; i < cfg_.max_inputs; ++i) {
+                    for (uint8_t j = 0; j < cfg_.max_outputs; ++j) {
+                        gain_[i][j] = gain_saved[i][j];
+                        for (uint32_t f = 0; f < consumed_frames; ++f) {
+                            gain_[i][j].Tick();
+                        }
+                    }
+                }
+            }
+        } else {
+            // 全静音：不写输出，按本拍帧数推进输入
+            consumed_frames = frames;
+        }
     }
 
-    // 3. 消费各轨数据（欠载轨不消费，防止 PCM 帧被撕裂）
-    for (uint8_t i = 0; i < cfg_.max_inputs; ++i) {
-        if (views[i].valid) inputs_[i]->Consume(need);
-    }
-
-    // 4. 输出。所有输出共用 any_output_data 判断：要么一起写、要么都不写
-    for (uint8_t j = 0; j < cfg_.max_outputs; ++j) {
-        if (out_active[j] && any_output_data) {
-            uint8_t* src = out_buf_.data() + static_cast<size_t>(j) * out_len;
-            outputs_[j]->sink->Write(src, out_len);
+    // 4. 消费：只消费真正写出去的帧数（欠载轨不消费，防止 PCM 帧被撕裂）。
+    //    写不下时输入 ring 留满，WriteInput 返回 0，背压自然传回生产者。
+    const size_t consume_bytes = static_cast<size_t>(consumed_frames) * frame_bytes;
+    if (consume_bytes > 0) {
+        for (uint8_t i = 0; i < cfg_.max_inputs; ++i) {
+            if (views[i].valid) inputs_[i]->Consume(consume_bytes);
         }
     }
 
@@ -804,12 +702,12 @@ MyAudioMixer::StepResult MyAudioMixer::Step()
         std::lock_guard<std::mutex> lock(stats_mutex_);
         stats_.underrun_frames += underrun;
         stats_.clip_samples    += clips;
-        stats_.frames_out      += frames;
+        stats_.frames_out      += consumed_frames;
     }
-    return any_output_data ? StepResult::kBusy : StepResult::kIdle;
+    if (!any_output_data) return StepResult::kIdle;
+    return consumed_frames > 0 ? StepResult::kBusy : StepResult::kIdle;
 }
 
-#if CONFIG_MY_AUDIO_MIXER_DRIVER_TASK
 void MyAudioMixer::TaskEntry(void* arg)
 {
     static_cast<MyAudioMixer*>(arg)->TaskLoop();
@@ -829,69 +727,3 @@ void MyAudioMixer::TaskLoop()
     }
     task_.store(nullptr);   // Stop() 轮询此句柄变为 nullptr 后再关闭各输出 sink
 }
-#endif
-
-// ============================================================
-// 后台驱动（仅 Driver::kBackground）
-//   esp_timer(ESP_TIMER_TASK) 周期触发 → 投递一个 BgStepTask 到 my-background，
-//   由共享后台线程执行一拍 Step()。去重计数 bg_queued_gen_ 保证队列里最多一个
-//   未开跑的 step，避免定时器节拍快于后台消费时堆积；bg_inflight_ 让 Stop/析构
-//   能安全等到在途 step 走完再关闭 sink / 删除定时器。
-// ============================================================
-#if CONFIG_MY_AUDIO_MIXER_DRIVER_BG
-void MyAudioMixer::ScheduleBgStep()
-{
-    std::lock_guard<std::mutex> lock(bg_mutex_);
-    if (bg_stopping_.load() || !running_) return;
-    if (bg_queued_gen_.load() != 0) return;   // 已有 step 待运行，节拍会看到
-    if (++bg_gen_ == 0) bg_gen_ = 1;
-    const uint32_t gen = bg_gen_;
-    bg_queued_gen_.store(gen);
-    bg_inflight_.fetch_add(1);
-    if (!MyBackground::GetInstance().Schedule<BgStepTask>(kBgTaskName, this, gen)) {
-        bg_inflight_.fetch_sub(1);
-        bg_queued_gen_.store(0);
-        ESP_LOGE(TAG, "Failed to schedule bg mix step (queue full?)");
-    }
-}
-
-void MyAudioMixer::OnBgStepRun(uint32_t gen)
-{
-    uint32_t expected = gen;
-    bg_queued_gen_.compare_exchange_strong(expected, 0);
-    Step();   // 推进一拍；Stop 已置 running_=false 时 Step 直接返回 kStopped
-}
-
-void MyAudioMixer::OnBgStepGone(uint32_t gen)
-{
-    uint32_t expected = gen;
-    bg_queued_gen_.compare_exchange_strong(expected, 0);
-    bg_inflight_.fetch_sub(1);
-}
-
-void MyAudioMixer::BgTimerCb(void* arg)
-{
-    auto* self = static_cast<MyAudioMixer*>(arg);
-    if (!self->bg_stopping_.load()) {
-        self->ScheduleBgStep();
-    }
-}
-
-void MyAudioMixer::StartBgTick()
-{
-    if (bg_stopping_.load() || bg_tick_running_ || bg_timer_ == nullptr) return;
-    const esp_err_t err = esp_timer_start_periodic(bg_timer_, static_cast<uint64_t>(cfg_.bg_tick_ms) * 1000);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_timer_start_periodic failed: %s", esp_err_to_name(err));
-        return;
-    }
-    bg_tick_running_ = true;
-}
-
-void MyAudioMixer::StopBgTick()
-{
-    if (!bg_tick_running_ || bg_timer_ == nullptr) return;
-    esp_timer_stop(bg_timer_);
-    bg_tick_running_ = false;
-}
-#endif  // CONFIG_MY_AUDIO_MIXER_DRIVER_BG
