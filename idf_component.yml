@@ -1,4 +1,4 @@
-version: "0.1.0"
+version: "0.1.1"
 description: "MIMO 音频混音矩阵"
 license: "MIT"
 repository: "https://github.com/smalllin0/my-audio-mixer.git"
