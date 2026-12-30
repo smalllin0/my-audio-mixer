@@ -48,7 +48,7 @@ public:
         uint32_t frames_out      = 0;   // 已写出的帧数累计
     };
 
-    MyAudioMixer() = default;
+    MyAudioMixer();
     ~MyAudioMixer();
     MyAudioMixer(const MyAudioMixer&)            = delete;
     MyAudioMixer& operator=(const MyAudioMixer&) = delete;

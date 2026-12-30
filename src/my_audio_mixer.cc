@@ -269,6 +269,8 @@ void MyAudioMixer::InputTrack::Consume(size_t need)
 
 
 
+MyAudioMixer::MyAudioMixer() = default;
+
 MyAudioMixer::~MyAudioMixer()
 {
     Stop();
